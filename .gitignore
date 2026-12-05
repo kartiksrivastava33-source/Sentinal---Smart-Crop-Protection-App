@@ -1,0 +1,69 @@
+﻿# Python virtual environments
+.venv/
+venv/
+env/
+
+# Python cache and testing
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model binaries (keep locally)
+*.pt
+*.pth
+*.onnx
+*.engine
+*.tflite
+*.weights
+
+# Generated outputs (keep locally)
+outputs/
+logs/
+*.log
+*.tmp
+
+# Environment variables and secrets
+.env
+.env.*
+!.env.example
+
+# Android generated files
+android_app/.gradle/
+android_app/**/build/
+android_app/local.properties
+android_app/**/local.properties
+
+# Signing keys and credentials
+*.jks
+*.keystore
+key.properties
+
+# IDE and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Local backups
+src_backup_before_jetson_sync/
+*.mp4
+*.avi
+*.mov
+*.mkv
+
+outputs/
+.venv/
+__pycache__/
+*.py[cod]
+*.pt
+*.pth
+*.onnx
+*.engine
+*.mp4
+*.avi
+*.mov
+*.mkv
+android_app/.gradle/
+android_app/**/build/

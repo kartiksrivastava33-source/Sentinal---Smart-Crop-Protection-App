@@ -1,0 +1,59 @@
+SENTINEL COMPLETION PATCH
+=========================
+
+This patch contains updated copies of:
+  src/combined_runner.py
+  src/trt_detector.py
+  src/audio_manager.py
+  Android app source files under android_app/
+
+BACKUP FIRST:
+  Copy your current src/combined_runner.py and src/trt_detector.py somewhere safe.
+  Back up your Android project folder.
+
+WINDOWS MERGE:
+  Copy the contents of this package's `src` folder into:
+    D:\ai proj\smart_crop_protection_rebuild\src
+  Copy `audio` into:
+    D:\ai proj\smart_crop_protection_rebuild\audio
+  Replace your Android project's `app/src/main` Kotlin files with the matching
+  files under `android_app/app/src/main`.
+
+IMPORTANT:
+  This package does NOT contain or replace model engine files.
+  Keep all existing .engine files and remaining src modules unchanged.
+  The person/dog path assumes models/yolov8n.engine is a COCO-80 YOLO engine
+  with output shape (1,84,8400). Verify its class mapping before relying on dog.
+  Audio assets nilgai.wav and wild_boar.wav must be supplied by you.
+  test_tone.wav is not a deterrent clip.
+
+JETSON:
+  Copy updated src/combined_runner.py, src/trt_detector.py and
+  src/audio_manager.py to the matching Jetson src directory.
+  Create audio/nilgai.wav and audio/wild_boar.wav there when selected.
+  Confirm `aplay -D plughw:2,0 audio/test_tone.wav` works.
+
+RUN:
+  From project root, launch the combined runner using your established command:
+    python3 -m src.combined_runner
+
+API:
+  GET  /api/audio/status
+  POST /api/audio/enable       {"enabled": true|false}
+  POST /api/audio/play         {"animal": "nilgai"|"wild_boar"}
+  POST /api/audio/stop         {}
+  POST /api/deterrent/enable   {"enabled": true|false}
+
+The audio manager is OFF by default. Enabling audio also permits automatic
+playback for confirmed Nilgai/Wild Boar events. The clips are capped at 15 sec.
+Relay ON/OFF controls are independent. Only enable the relay after verifying
+its wiring and connected load. These endpoints have no authentication: use
+only on a trusted private network; never port-forward the Jetson API to the
+public internet.
+
+VALIDATION:
+  Python files passed syntax compilation in the build environment.
+  Android Gradle compilation could not be run because Gradle distribution
+  download failed due DNS/network access. Build in Android Studio on your PC.
+  Jetson TensorRT inference, actual speaker playback, phone connectivity,
+  and GPIO relay operation still require on-device testing.

@@ -1,0 +1,4 @@
+Copy only this model into this folder:
+sentinel_yolo_v1_real.pt - your trained custom model for nilgai and wild_boar.
+
+No separate person-detection model is used or required.
