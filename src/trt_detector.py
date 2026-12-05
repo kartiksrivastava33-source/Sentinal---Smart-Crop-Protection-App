@@ -13,6 +13,16 @@ The existing TensorRT engines are expected to have:
   COCO:     (1, 3, 640, 640) -> (1, 84, 8400)
 
 No engine files are modified or rebuilt by this module.
+
+Wild boar accuracy changes (v2, engines unchanged):
+  * Class-agnostic NMS for the 2-class wildlife engine: one animal can no longer
+    produce both a "wild_boar" and a "nilgai" box that split its track.
+  * Optional low-light enhancement (CLAHE + gamma) of dark frames before the
+    wildlife engine only (wild boar are mostly active at dusk/night).
+  * Tracker: per-class threshold to START a track (wild_boar 0.18, others 0.25),
+    tracks survive boar<->nilgai label flicker, and the track class is decided by
+    a confidence-weighted vote over recent frames.
+  * person_overlap(): a weak/small person box no longer deletes a boar.
 """
 import os
 
@@ -23,6 +33,56 @@ import tensorrt as trt
 
 NAMES = ["nilgai", "wild_boar"]
 INPUT_SIZE = 640
+
+# ---- Wild boar accuracy settings (can be changed by the runner at start-up) ----
+# Low-light enhancement is applied only to the wildlife engine input, never to
+# the stream, snapshots or the person engine.
+ENHANCE_DARK = True
+DARK_THRESHOLD = 60.0          # mean brightness (0-255) below which a frame counts as dark
+# Minimum confidence to START a new wildlife track, per class id (NAMES index).
+# Weak detections between LOW_FLOOR and these values can still keep an existing track alive.
+TRACK_START_CONF = {0: 0.25, 1: 0.18}   # nilgai, wild_boar
+TRACK_START_DEFAULT = 0.25
+TRACK_LOW_FLOOR = 0.10
+
+
+def frame_brightness(image):
+    """Mean brightness 0-255 on a 1/8 subsample (fast)."""
+    small = image[::8, ::8]
+    if small.ndim == 3:
+        small = small.mean(axis=2)
+    return float(small.mean())
+
+
+_GAMMA_LUTS = {}
+
+
+def _gamma_lut(gamma):
+    if gamma not in _GAMMA_LUTS:
+        _GAMMA_LUTS[gamma] = np.clip(
+            np.array([((i / 255.0) ** gamma) * 255.0 for i in range(256)]), 0, 255
+        ).astype(np.uint8)
+    return _GAMMA_LUTS[gamma]
+
+
+def enhance_dark(image, threshold=None):
+    """
+    Return (image, enhanced). Dark BGR frames get CLAHE on the L channel plus a
+    gamma lift; frames at or above the threshold are returned unchanged.
+    """
+    limit = DARK_THRESHOLD if threshold is None else float(threshold)
+    if image is None or image.ndim != 3 or image.shape[2] != 3:
+        return image, False
+    brightness = frame_brightness(image)
+    if brightness >= limit:
+        return image, False
+    gamma = 0.55 if brightness < 35.0 else 0.75
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+    l_channel, a_channel, b_channel = cv2.split(lab)
+    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+    l_channel = cv2.LUT(clahe.apply(l_channel), _gamma_lut(gamma))
+    merged = cv2.merge((l_channel, a_channel, b_channel))
+    return cv2.cvtColor(merged, cv2.COLOR_LAB2BGR), True
 
 
 def iou(box_a, box_b):
@@ -167,6 +227,9 @@ class Model(object):
         )
 
         self.output_shape = output_shape
+        # The 2-class wildlife engine has 6 attributes (4 box + 2 classes).
+        self.is_wildlife = self.num_attributes == 6
+        self.enhanced_frames = 0
         self.input_tensor = torch.empty(
             input_shape, dtype=self.input_dtype, device="cuda"
         )
@@ -203,13 +266,27 @@ class Model(object):
             )
         )
 
-    def run(self, image, threshold=0.25, person=False):
+    def run(self, image, threshold=0.25, person=False, agnostic_nms=None,
+            enhance=None):
         """
         Return [(xyxy_box, confidence, class_id), ...] in source pixels.
 
         For a COCO engine, person=True selects COCO class 0 (person).
         For the wildlife engine, class IDs 0 and 1 map to NAMES.
+
+        agnostic_nms: None = automatic (on for the 2-class wildlife engine).
+        enhance:      None = automatic (ENHANCE_DARK, wildlife engine only).
         """
+        if enhance is None:
+            enhance = ENHANCE_DARK and self.is_wildlife and not person
+        if agnostic_nms is None:
+            agnostic_nms = self.is_wildlife and not person
+
+        if enhance:
+            image, was_enhanced = enhance_dark(image)
+            if was_enhanced:
+                self.enhanced_frames += 1
+
         tensor, ratio, left, top = prep(image)
 
         source = torch.from_numpy(tensor).unsqueeze(0)
@@ -298,11 +375,24 @@ class Model(object):
                 box, float(confidences[index]), int(class_ids[index])
             ))
 
-        return self._nms(detections, 0.70)
+        return self._nms(detections, 0.70, agnostic=agnostic_nms)
 
     @staticmethod
-    def _nms(detections, threshold):
+    def _nms(detections, threshold, agnostic=False):
         kept = []
+        if agnostic:
+            # One box per object regardless of class: the highest-scoring label
+            # wins, so a boar cannot also leave a weaker "nilgai" box behind.
+            group = sorted(detections, key=lambda item: item[1], reverse=True)
+            while group:
+                best = group.pop(0)
+                kept.append(best)
+                group = [
+                    item for item in group
+                    if iou(best[0], item[0]) < threshold
+                ]
+            return kept
+
         class_ids = sorted(set(item[2] for item in detections))
 
         for class_id in class_ids:
@@ -334,6 +424,16 @@ class Track(object):
         self.vy = 0.0
         self.age = 1
         self.hits = 1
+        # Confidence-weighted class votes (decayed), so a boar that is briefly
+        # labelled "nilgai" keeps its identity and its label.
+        self.class_votes = {self.cls: self.score}
+        self.max_score = self.score
+
+    def vote(self, class_id, score, decay):
+        for key in list(self.class_votes.keys()):
+            self.class_votes[key] *= decay
+        self.class_votes[class_id] = self.class_votes.get(class_id, 0.0) + float(score)
+        self.cls = max(self.class_votes, key=self.class_votes.get)
 
     def predicted_box(self):
         # Extrapolate only a short distance; avoid runaway predictions.
@@ -356,12 +456,40 @@ class Tracker(object):
     """
 
     def __init__(self, max_miss=45, min_iou=0.02,
-                 max_normalized_distance=1.25):
+                 max_normalized_distance=1.25, class_agnostic=True,
+                 start_conf=None, start_default=None, low_floor=None,
+                 vote_decay=0.85, class_switch_penalty=0.10,
+                 weak_min_iou=0.10, weak_max_miss=2,
+                 tentative_hits=3):
+        """
+        class_agnostic: match detections to tracks across wildlife classes
+                        (boar<->nilgai flicker keeps one track). Set False for
+                        the original strict same-class behaviour.
+        start_conf:     {class_id: min confidence to start a track}; defaults
+                        to TRACK_START_CONF (wild_boar 0.18, nilgai 0.25).
+        """
         self.tracks = []
         self.next_id = 1
         self.max_miss = int(max_miss)
         self.min_iou = float(min_iou)
         self.max_normalized_distance = float(max_normalized_distance)
+        self.class_agnostic = bool(class_agnostic)
+        self.start_conf = dict(TRACK_START_CONF if start_conf is None else start_conf)
+        self.start_default = float(TRACK_START_DEFAULT if start_default is None else start_default)
+        self.low_floor = float(TRACK_LOW_FLOOR if low_floor is None else low_floor)
+        self.vote_decay = float(vote_decay)
+        self.class_switch_penalty = float(class_switch_penalty)
+        self.weak_min_iou = float(weak_min_iou)
+        # Tentative tracks (never scored >= start_default) are dropped quickly,
+        # so stale weak tracks cannot collect random noise.
+        self.weak_max_miss = int(weak_max_miss)
+        # A track that has only weak scores is reported to the runner after it
+        # has been matched in this many frames (built-in false-alarm guard that
+        # works with any runner loop).
+        self.tentative_hits = int(tentative_hits)
+
+    def _starts_track(self, detection):
+        return float(detection[1]) >= self.start_conf.get(int(detection[2]), self.start_default)
 
     def _match(self, tracks, detections):
         if not tracks or not detections:
@@ -383,7 +511,8 @@ class Tracker(object):
             )
 
             for di, detection in enumerate(detections):
-                if track.cls != int(detection[2]):
+                same_class = track.cls == int(detection[2])
+                if not same_class and not self.class_agnostic:
                     continue
                 box = detection[0]
                 dcx = (box[0] + box[2]) / 2.0
@@ -396,6 +525,14 @@ class Tracker(object):
                 normalized_distance = distance / max(pdiag, ddiag, 40.0)
                 overlap = iou(predicted, box)
 
+                if (float(detection[1]) < self.start_default and
+                        overlap < self.weak_min_iou):
+                    # Weak detections (e.g. a 0.18-0.24 boar at night) must
+                    # overlap the track's predicted box. A real animal moves far
+                    # less than its own length between AI frames; random weak
+                    # noise around the frame cannot be chained into a track.
+                    continue
+
                 if (overlap >= self.min_iou or
                         normalized_distance <= distance_gate):
                     valid[ti, di] = True
@@ -403,7 +540,8 @@ class Tracker(object):
                         normalized_distance / max(distance_gate, 1e-6), 1.0
                     )
                     costs[ti, di] = (
-                        0.65 * (1.0 - overlap) + 0.35 * distance_cost
+                        0.65 * (1.0 - overlap) + 0.35 * distance_cost +
+                        (0.0 if same_class else self.class_switch_penalty)
                     )
 
         # Greedy global-cost assignment avoids a SciPy dependency on Nano.
@@ -430,8 +568,7 @@ class Tracker(object):
             [i for i in range(len(detections)) if i not in used_detections]
         )
 
-    @staticmethod
-    def _update_track(track, detection):
+    def _update_track(self, track, detection):
         old_cx = (track.box[0] + track.box[2]) / 2.0
         old_cy = (track.box[1] + track.box[3]) / 2.0
         new_cx = (detection[0][0] + detection[0][2]) / 2.0
@@ -444,7 +581,8 @@ class Tracker(object):
         track.vy = 0.70 * track.vy + 0.30 * measured_vy
         track.box = list(detection[0])
         track.score = float(detection[1])
-        track.cls = int(detection[2])
+        track.vote(int(detection[2]), float(detection[1]), self.vote_decay)
+        track.max_score = max(track.max_score, float(detection[1]))
         track.miss = 0
         track.age += steps
         track.hits += 1
@@ -452,8 +590,12 @@ class Tracker(object):
     def update(self, detections):
         # ByteTrack-style second pass: weak detections can preserve an existing
         # track but cannot create a new track on their own.
-        high = [d for d in detections if float(d[1]) >= 0.25]
-        low = [d for d in detections if 0.10 <= float(d[1]) < 0.25]
+        # Per-class start thresholds: a weak but real wild boar (e.g. 0.18-0.24
+        # at night) can now start a track; event confirmation still needs
+        # several distinct frames in the runner.
+        high = [d for d in detections if self._starts_track(d)]
+        low = [d for d in detections
+               if not self._starts_track(d) and float(d[1]) >= self.low_floor]
 
         matches, unmatched_track_indices, unmatched_high = self._match(
             self.tracks, high
@@ -484,18 +626,36 @@ class Tracker(object):
 
         self.tracks = [
             track for track in self.tracks
-            if track.miss <= self.max_miss
+            if track.miss <= (self.max_miss
+                              if track.max_score >= self.start_default
+                              else self.weak_max_miss)
         ]
-        return [track for track in self.tracks if track.miss == 0]
+        return [
+            track for track in self.tracks
+            if track.miss == 0 and (track.max_score >= self.start_default or
+                                    track.hits >= self.tentative_hits)
+        ]
 
 
-def person_overlap(animal_box, person_boxes, threshold=0.10):
-    """True when a person box overlaps or its centre lies inside animal box."""
+def person_overlap(animal_box, person_boxes, threshold=0.30,
+                   min_area_ratio=0.25):
+    """
+    True when the animal box is probably a person: strong overlap (IoU >=
+    threshold), or the person's centre lies inside the animal box AND the person
+    box is not tiny compared with it. A small or barely touching person box
+    (often a false "person" on a dark boar) no longer deletes the animal.
+    """
+    animal_area = max(1.0, (float(animal_box[2]) - float(animal_box[0])) *
+                      (float(animal_box[3]) - float(animal_box[1])))
     for person_box in person_boxes:
         center_x = (person_box[0] + person_box[2]) / 2.0
         center_y = (person_box[1] + person_box[3]) / 2.0
-        if (iou(animal_box, person_box) >= threshold or
-                (animal_box[0] <= center_x <= animal_box[2] and
-                 animal_box[1] <= center_y <= animal_box[3])):
+        person_area = max(0.0, (float(person_box[2]) - float(person_box[0])) *
+                          (float(person_box[3]) - float(person_box[1])))
+        if iou(animal_box, person_box) >= threshold:
+            return True
+        if (animal_box[0] <= center_x <= animal_box[2] and
+                animal_box[1] <= center_y <= animal_box[3] and
+                person_area >= min_area_ratio * animal_area):
             return True
     return False

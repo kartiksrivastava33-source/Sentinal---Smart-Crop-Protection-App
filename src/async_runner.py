@@ -14,6 +14,11 @@ Features:
 - Compact event metadata CSV for later behaviour-pattern analysis.
 - APIs: /stream.mjpg, /api/status, /api/events, /api/events/<id>/snapshot.jpg,
   /api/analytics/patterns and /api/analytics/risk?zone=grid_r2c2
+- Wild boar accuracy (v2): per-class thresholds (wild_boar 0.18), tracks and
+  confirmation survive boar<->nilgai label flicker, low-light enhancement of
+  dark frames for the wildlife engine, and only confident, large-enough person
+  boxes suppress an animal. Settings: --boar-conf, --no-enhance-dark,
+  --dark-threshold. Reported in /api/status -> "wildlife_detection".
 
 Python 3.6 compatible.
 """
@@ -30,8 +35,11 @@ from urllib.parse import urlparse, parse_qs
 
 import cv2
 
+import src.trt_detector as trt_detector
 from src.trt_detector import Model, Tracker, NAMES, person_overlap
-from src.behavior_engine import get_patterns, get_risk
+from src.behavior_engine import BehaviorEngine
+from src.deterrent_controller import DeterrentController
+from src.alert_manager import AlertManager
 
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,7 +49,17 @@ CAMERA_WIDTH = 1280
 CAMERA_HEIGHT = 720
 CAMERA_FPS = 30
 EVENT_MIN_CONF = 0.20
+# Per-class minimum track score for counting a confirmation hit. Wild boar are
+# dark, low and mostly nocturnal, so the model often scores them lower.
+CLASS_EVENT_MIN_CONF = {"nilgai": 0.20, "wild_boar": 0.18}
+# Only reasonably confident person boxes may suppress an overlapping animal.
+PERSON_SUPPRESS_CONF = 0.35
 CONFIRM_HITS = 3
+# Weak-only tracks are already held back by the tracker until they have been
+# matched in 3 frames (Tracker.tentative_hits), so in total a weak wild boar
+# needs about 5 consistent frames. Raise CONFIRM_HITS_WEAK to be stricter.
+STRONG_SCORE = 0.25
+CONFIRM_HITS_WEAK = CONFIRM_HITS
 CONFIRM_WINDOW_SECONDS = 3.0
 TRACK_STATE_TTL = 8.0
 EVENT_DEDUPE_SECONDS = 8.0
@@ -59,6 +77,7 @@ class State(object):
     raw_seq = 0
     raw_time = 0.0
     view_jpeg = None
+    view_seq = 0
     detections = []
     events = []
     event_images = {}
@@ -76,7 +95,15 @@ class State(object):
     metadata_path = None
     output_dir = None
     session_id = None
-    model_status = {}
+    behavior = None
+    alerts = None
+    deterrent = None
+    wild_model = None
+    model_status = {
+        "wildlife": {"loaded": False, "error": None},
+        "person": {"loaded": False, "error": None},
+        "pest": {"loaded": False, "error": None}
+    }
 
 
 def _zone_for_box(box, frame_width, frame_height):
@@ -173,6 +200,11 @@ def add_event(session_id, animal, track_id, confidence,
         }
         State.events.append(event)
         State.event_images[event_id] = encoded.tobytes()
+        if State.behavior is not None:
+            try:
+                State.behavior.record_sighting(event)
+            except Exception as behavior_error:
+                print("[BEHAVIOR ERROR] {}".format(behavior_error), flush=True)
 
         while len(State.events) > MAX_MEMORY_EVENTS:
             old = State.events.pop(0)
@@ -198,6 +230,14 @@ def add_event(session_id, animal, track_id, confidence,
     print("[NEW SIGHTING] {} | track {} | {} | confidence {:.2f}".format(
         animal, track_id, zone, confidence
     ), flush=True)
+
+    # Alerts are independent of the deterrent and run only for accepted events.
+    if State.alerts is not None:
+        try:
+            State.alerts.notify(animal, track_id)
+        except Exception as alert_error:
+            print("[ALERT ERROR] {}".format(alert_error), flush=True)
+
     return True
 
 
@@ -332,12 +372,33 @@ class StreamHandler(BaseHTTPRequestHandler):
         elif path.startswith("/api/events/") and path.endswith("/snapshot.jpg"):
             self.send_snapshot(path)
         elif path == "/api/analytics/patterns":
-            self.send_json(get_patterns(State.metadata_path))
+            query = parse_qs(parsed.query)
+            try:
+                days = int(query.get("days", ["90"])[0])
+                if days < 1 or days > 3650:
+                    raise ValueError("days must be between 1 and 3650")
+            except (TypeError, ValueError) as error:
+                self.send_json({"error": str(error)}, status=400)
+                return
+            self.send_json(State.behavior.patterns(days) if State.behavior
+                           else {"error": "behaviour database unavailable"})
         elif path == "/api/analytics/risk":
             query = parse_qs(parsed.query)
             zone = query.get("zone", [None])[0]
-            animal = query.get("animal", [None])[0]
-            self.send_json(get_risk(State.metadata_path, zone, animal))
+            species = query.get("species", [None])[0]
+            try:
+                days = int(query.get("days", ["90"])[0])
+                if days < 1 or days > 3650:
+                    raise ValueError("days must be between 1 and 3650")
+            except (TypeError, ValueError) as error:
+                self.send_json({"error": str(error)}, status=400)
+                return
+            self.send_json(State.behavior.risk(zone, species, days)
+                           if State.behavior else
+                           {"error": "behaviour database unavailable"})
+        elif path == "/api/deterrent/status":
+            self.send_json(State.deterrent.status() if State.deterrent
+                           else {"enabled": False, "status": "unavailable"})
         else:
             self.send_error(404)
 
@@ -358,7 +419,26 @@ class StreamHandler(BaseHTTPRequestHandler):
             ),
             "captured_frames": State.total_captured,
             "inference_frames": State.total_inferences,
-            "last_error": State.last_error
+            "last_error": State.last_error,
+            "deterrent": (State.deterrent.status()
+                          if State.deterrent else {"enabled": False}),
+            "wildlife_detection": {
+                "classes": list(NAMES),
+                "track_start_threshold": dict(
+                    (NAMES[k], v) for k, v in trt_detector.TRACK_START_CONF.items()
+                    if 0 <= k < len(NAMES)
+                ),
+                "event_min_threshold": dict(CLASS_EVENT_MIN_CONF),
+                "confirm_hits": CONFIRM_HITS,
+                "confirm_hits_weak": CONFIRM_HITS_WEAK,
+                "person_suppress_threshold": PERSON_SUPPRESS_CONF,
+                "low_light_enhancement": bool(trt_detector.ENHANCE_DARK),
+                "dark_threshold": trt_detector.DARK_THRESHOLD,
+                "enhanced_frames": (State.wild_model.enhanced_frames
+                                    if State.wild_model is not None else 0),
+                "class_agnostic_nms": True,
+                "class_voting": True
+            }
         }
 
     def stream_video(self):
@@ -376,7 +456,7 @@ class StreamHandler(BaseHTTPRequestHandler):
             while State.running:
                 with State.lock:
                     payload = State.view_jpeg
-                    seq = State.raw_seq
+                    seq = State.view_seq
                 if payload is not None and seq != last_sent:
                     self.wfile.write(
                         b"--frame\r\n"
@@ -412,9 +492,9 @@ class StreamHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
 
-    def send_json(self, data):
+    def send_json(self, data, status=200):
         payload = json.dumps(data).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(payload)))
         self.send_header("Cache-Control", "no-store")
@@ -478,7 +558,8 @@ def ai_loop(wild_model, person_model, session_id):
         try:
             height, width = frame.shape[:2]
             person_detections = person_model.run(frame, 0.25, True)
-            people = [item[0] for item in person_detections]
+            people = [item[0] for item in person_detections
+                      if item[1] >= PERSON_SUPPRESS_CONF]
 
             wildlife = wild_model.run(frame, 0.10, False)
             wildlife = [
@@ -502,11 +583,17 @@ def ai_loop(wild_model, person_model, session_id):
                 boxes.append((box, animal, track_id, score))
                 active_ids.add(track_id)
 
-                if track_id in confirmed_ids or score < EVENT_MIN_CONF:
+                if (track_id in confirmed_ids or
+                        score < CLASS_EVENT_MIN_CONF.get(animal, EVENT_MIN_CONF)):
                     continue
 
                 info = track_state.get(track_id)
-                if info is None or info["animal"] != animal:
+                if info is not None and info["animal"] != animal:
+                    # The tracker's class vote changed the label (boar<->nilgai
+                    # flicker). Keep the confirmation progress; the event uses
+                    # the label that is current when it is confirmed.
+                    info["animal"] = animal
+                if info is None:
                     info = {
                         "animal": animal,
                         "hits": 0,
@@ -525,7 +612,9 @@ def ai_loop(wild_model, person_model, session_id):
                     info["best_frame"] = frame.copy()
                     info["best_box"] = box
 
-                if (info["hits"] >= CONFIRM_HITS and
+                required_hits = (CONFIRM_HITS if info["best_score"] >= STRONG_SCORE
+                                 else CONFIRM_HITS_WEAK)
+                if (info["hits"] >= required_hits and
                         now - info["first_seen"] <= CONFIRM_WINDOW_SECONDS):
                     try:
                         best = info["best_frame"].copy()
@@ -559,7 +648,7 @@ def ai_loop(wild_model, person_model, session_id):
                 elif now - info["first_seen"] > CONFIRM_WINDOW_SECONDS:
                     # Restart confirmation window if the animal remains visible
                     # but had intermittent confidence during the first window.
-                    if info["hits"] < CONFIRM_HITS:
+                    if info["hits"] < CONFIRM_HITS_WEAK:
                         info["hits"] = 0
                         info["best_score"] = -1.0
                         info["best_frame"] = None
@@ -653,11 +742,6 @@ def open_camera(camera_index):
     camera.set(cv2.CAP_PROP_FPS, CAMERA_FPS)
     camera.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
-    try:
-        camera.set(cv2.CAP_PROP_AUTOFOCUS, 1)
-    except Exception:
-        pass
-
     actual_width = int(camera.get(cv2.CAP_PROP_FRAME_WIDTH))
     actual_height = int(camera.get(cv2.CAP_PROP_FRAME_HEIGHT))
     actual_fps = camera.get(cv2.CAP_PROP_FPS)
@@ -683,7 +767,20 @@ def main():
     parser.add_argument("--camera", type=int, default=0)
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--output-dir", default=DEFAULT_OUT)
+    parser.add_argument("--boar-conf", type=float, default=0.18,
+                        help="wild boar threshold to start a track and count a hit (default 0.18)")
+    parser.add_argument("--no-enhance-dark", action="store_true",
+                        help="disable low-light enhancement for the wildlife engine")
+    parser.add_argument("--dark-threshold", type=float, default=60.0,
+                        help="mean brightness below which a frame is enhanced (default 60)")
     args = parser.parse_args()
+
+    if not 0.05 <= args.boar_conf <= 0.9:
+        parser.error("--boar-conf must be between 0.05 and 0.9")
+    trt_detector.TRACK_START_CONF[NAMES.index("wild_boar")] = args.boar_conf
+    CLASS_EVENT_MIN_CONF["wild_boar"] = args.boar_conf
+    trt_detector.ENHANCE_DARK = not args.no_enhance_dark
+    trt_detector.DARK_THRESHOLD = args.dark_threshold
 
     out_dir = os.path.abspath(os.path.expanduser(args.output_dir))
     if not os.path.isdir(out_dir):
@@ -696,11 +793,12 @@ def main():
         test_file.write("ok")
     os.remove(test_path)
 
-    State.running = True
+    State.running = False
     State.raw = None
     State.raw_seq = 0
     State.raw_time = 0.0
     State.view_jpeg = None
+    State.view_seq = 0
     State.detections = []
     State.events = []
     State.event_images = {}
@@ -708,11 +806,6 @@ def main():
     State.camera_fps = 0.0
     State.ai_fps = 0.0
     State.last_error = None
-    State.model_status = {
-        "wildlife": {"loaded": False, "error": None},
-        "person": {"loaded": False, "error": None},
-        "pest": {"loaded": False, "error": None}
-    }
     State.total_captured = 0
     State.total_inferences = 0
     State.started_at = time.time()
@@ -720,32 +813,33 @@ def main():
     State.metadata_path = metadata_path
     State.output_dir = out_dir
     State.session_id = datetime.now().strftime("%Y%m%d_%H%M%S")
+    State.behavior = BehaviorEngine(os.path.join(out_dir, "behavior_history.sqlite3"))
+    State.alerts = AlertManager(
+        output_dir=out_dir,
+        cooldown_seconds=30.0,
+        sound_enabled=True
+    )
+    # Safe default: no relay hardware is energized until the circuit and
+    # non-harmful deterrent have been validated on the actual device.
+    State.deterrent = DeterrentController(
+        enabled=False,
+        pin=18,
+        active_level=1,
+        inactive_level=0,
+        duration_seconds=5.0,
+        cooldown_seconds=30.0,
+        gpio_mode="BOARD"
+    )
 
-    print("[START] Output directory (metadata only): {}".format(out_dir),
+    print("[START] Output directory (metadata + behaviour database): {}".format(out_dir),
           flush=True)
     print("[START] Loading existing TensorRT engines; no engine rebuild...",
           flush=True)
     wild_engine = os.path.join(ROOT, "models", "sentinel_yolo_v1_real.engine")
     person_engine = os.path.join(ROOT, "models", "yolov8n.engine")
-    try:
-        wild_model = Model(wild_engine)
-        with State.lock:
-            State.model_status["wildlife"]["loaded"] = True
-    except Exception as error:
-        with State.lock:
-            State.model_status["wildlife"]["error"] = str(error)
-            State.last_error = "Wildlife model initialization: " + str(error)
-        raise
-
-    try:
-        person_model = Model(person_engine)
-        with State.lock:
-            State.model_status["person"]["loaded"] = True
-    except Exception as error:
-        with State.lock:
-            State.model_status["person"]["error"] = str(error)
-            State.last_error = "Person model initialization: " + str(error)
-        raise
+    wild_model = Model(wild_engine)
+    person_model = Model(person_engine)
+    State.wild_model = wild_model
 
     camera, width, height = open_camera(args.camera)
     State.camera_width = width
@@ -756,6 +850,7 @@ def main():
     server_thread.daemon = True
     server_thread.start()
 
+    State.running = True
     threads = [
         threading.Thread(target=capture_loop, args=(camera,)),
         threading.Thread(
@@ -783,8 +878,15 @@ def main():
     print("[READY] HISTORICAL ACTIVITY: http://JETSON_IP:{}/api/analytics/risk".format(
         args.port
     ), flush=True)
-    print("[RULE] Event confirmation: {} distinct AI frames, confidence >= {:.2f}".format(
-        CONFIRM_HITS, EVENT_MIN_CONF
+    print("[READY] DETERRENT STATUS: http://JETSON_IP:{}/api/deterrent/status".format(
+        args.port
+    ), flush=True)
+    print("[RULE] Event confirmation: {} distinct AI frames | min confidence {}".format(
+        CONFIRM_HITS, CLASS_EVENT_MIN_CONF
+    ), flush=True)
+    print("[RULE] Track start thresholds: {} | low-light enhancement: {} (dark < {:.0f})".format(
+        dict((NAMES[k], v) for k, v in trt_detector.TRACK_START_CONF.items()),
+        "ON" if trt_detector.ENHANCE_DARK else "OFF", trt_detector.DARK_THRESHOLD
     ), flush=True)
     print("[STORAGE] Video recording OFF | Disk snapshots OFF | RAM snapshots ON",
           flush=True)
@@ -802,9 +904,21 @@ def main():
         camera.release()
         server.shutdown()
         server.server_close()
+
+        # Always attempt to switch the relay OFF during shutdown.
+        if State.deterrent is not None:
+            try:
+                State.deterrent.cleanup()
+            except Exception as cleanup_error:
+                print("[DETERRENT CLEANUP ERROR] {}".format(
+                    cleanup_error
+                ), flush=True)
+
         with State.event_lock:
             State.event_images.clear()
             State.events = []
+        State.alerts = None
+        State.behavior = None
         print("[STOP] Stopped. No video or snapshot image files were written.",
               flush=True)
 

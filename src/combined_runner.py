@@ -6,6 +6,7 @@ Jetson Nano / Python 3.6 / TensorRT 8.2.
 """
 import os
 import time
+import atexit
 import csv
 import threading
 import json
@@ -20,8 +21,14 @@ from src.alert_manager import AlertManager
 
 OriginalStreamHandler = base.StreamHandler
 ROOT = base.ROOT
-AUDIO = AudioManager(os.path.join(ROOT, 'audio'), device='plughw:2,0', enabled=True)
-WILDLIFE_CONFIDENCE = 0.35
+AUDIO = AudioManager(
+    os.path.join(ROOT, 'audio'),
+    device='PulseAudio default sink',
+    enabled=True, wait_seconds=3.0, lost_grace_seconds=1.5,
+    output_dir=os.path.join(ROOT, 'outputs')
+)
+WILDLIFE_CONFIDENCE = 0.60
+DETERRENT_MIN_CONFIDENCE = 0.70
 PERSON_CONFIDENCE = 0.25
 PEST_CONFIDENCE = 0.60
 PEST_EVERY_N_FRAMES = 3
@@ -427,6 +434,18 @@ class CombinedStreamHandler(OriginalStreamHandler):
 
 def combined_ai_loop(wild_model, person_model, session_id):
     global _PEST_CSV_PATH, _PEST_PREVIOUS
+
+    with base.State.lock:
+        base.State.model_status["wildlife"]["loaded"] = (
+            wild_model is not None
+        )
+        base.State.model_status["wildlife"]["error"] = None
+
+        base.State.model_status["person"]["loaded"] = (
+            person_model is not None
+        )
+        base.State.model_status["person"]["error"] = None
+
     pest_engine = os.path.join(ROOT, "models", "pest.engine")
     try:
         pest_model = PestModel(pest_engine)
@@ -446,12 +465,13 @@ def combined_ai_loop(wild_model, person_model, session_id):
     _PEST_PREVIOUS = []
     alert_manager = AlertManager(
         base.State.output_dir, cooldown_seconds=30.0,
-        sound_enabled=True
+        sound_enabled=False
     )
 
     tracker = Tracker()
     track_state = {}
     confirmed_ids = set()
+    deterrent_triggered_ids = set()
     last_seq = -1
     pest_frame_counter = 0
     pest_boxes = []
@@ -520,7 +540,7 @@ def combined_ai_loop(wild_model, person_model, session_id):
 
             tracks = tracker.update(wildlife)
             boxes = list(pest_boxes)
-            active_ids = set()
+            active_tracks = {}
             now = time.time()
 
             for track in tracks:
@@ -529,9 +549,38 @@ def combined_ai_loop(wild_model, person_model, session_id):
                 score = float(track.score)
                 box = list(track.box)
                 boxes.append((box, animal, track_id, score))
-                active_ids.add(track_id)
+                if (score >= DETERRENT_MIN_CONFIDENCE and
+                        track_id not in deterrent_triggered_ids):
+                    # GPIO deterrent, if configured and enabled.
+                    if base.State.deterrent is not None:
+                        try:
+                            base.State.deterrent.activate()
+                        except Exception as error:
+                            print("[DETERRENT GPIO ERROR] {}".format(error),
+                                  flush=True)
 
-                if track_id in confirmed_ids or score < base.EVENT_MIN_CONF:
+                    # Audio is independent of GPIO.
+                    if AUDIO.enabled:
+                        try:
+                            result = AUDIO.start_session(animal, track_id)
+                            if not result.get("ok"):
+                                print("[AUDIO] {}".format(
+                                    result.get("error")), flush=True)
+                        except Exception as error:
+                            print("[AUDIO ERROR] {}".format(error), flush=True)
+
+                    deterrent_triggered_ids.add(track_id)
+                    print("[DETERRENT] {} | confidence {:.2f}".format(
+                        animal, score), flush=True)
+
+                # Keep a triggered animal active while its track exists.
+                if track_id in deterrent_triggered_ids:
+                    active_tracks[track_id] = animal
+
+                if track_id in confirmed_ids:
+                    active_tracks[track_id] = animal
+                    continue
+                if score < base.EVENT_MIN_CONF:
                     continue
                 info = track_state.get(track_id)
                 if info is None or info["animal"] != animal:
@@ -574,26 +623,22 @@ def combined_ai_loop(wild_model, person_model, session_id):
                         )
                         alert_manager.notify(animal, track_id)
 
-                        if AUDIO.enabled:
-                            audio_result = AUDIO.start_session(
-                                animal, track_id
-                            )
-                            if not audio_result.get("ok"):
-                                print("[AUDIO] {}".format(
-                                    audio_result.get("error")), flush=True)
                         confirmed_ids.add(track_id)
+                        active_tracks[track_id] = animal
                     except Exception as error:
                         print("[WILDLIFE EVENT ERROR] {}".format(error),
                               flush=True)
 
-            # Refresh presence for the active wildlife audio session.
-            AUDIO.update_presence(active_ids)
+            # Send every confirmed, currently tracked animal to the
+            # adaptive audio manager. It handles multiple IDs together.
+            AUDIO.update_presence(active_tracks)
 
             for track_id in list(track_state.keys()):
                 info = track_state[track_id]
-                if track_id not in active_ids:
+                if track_id not in active_tracks:
                     if now - info["last_seen"] > base.TRACK_STATE_TTL:
                         del track_state[track_id]
+                        deterrent_triggered_ids.discard(track_id)
                 elif now - info["first_seen"] > base.CONFIRM_WINDOW_SECONDS:
                     if info["hits"] < base.CONFIRM_HITS:
                         info["hits"] = 0
@@ -627,5 +672,11 @@ base.ai_loop = combined_ai_loop
 base.StreamHandler = CombinedStreamHandler
 
 
+atexit.register(AUDIO.cleanup)
+
+
 if __name__ == "__main__":
-    base.main()
+    try:
+        base.main()
+    finally:
+        AUDIO.cleanup()
