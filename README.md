@@ -4,7 +4,7 @@ Sentinel is an edge-AI crop protection prototype designed to monitor a farm came
 
 The primary deployment target is **NVIDIA Jetson Nano 4GB** using **TensorRT** for on-device inference. The repository also contains a Windows webcam development path and an Android companion application.
 
-> **Project status:** The backend and Android integration code are in the repository. Actual camera, TensorRT-engine, audio, relay and long-duration behaviour must be validated on the target Jetson hardware before a field deployment.
+> **Project status:** The Jetson camera-to-inference pipeline, backend APIs, and Android companion-app connection have been integrated and validated in field testing. Validation covers the deployed detection and monitoring workflow; performance can vary with camera conditions, model engines and hardware. Physical relay/ultrasonic deterrent control remains a separate safety-gated integration.
 
 ## What the system does
 
@@ -30,7 +30,7 @@ The pest model recognises:
 - Stem Borer Larva
 - Whitefly
 
-The current confidence thresholds in `src/combined_runner.py` are:
+The configured confidence thresholds in `src/combined_runner.py` are:
 
 | Detector | Confidence threshold |
 |---|---:|
@@ -38,7 +38,7 @@ The current confidence thresholds in `src/combined_runner.py` are:
 | Person | `0.25` |
 | Pest | `0.60` |
 
-These are the configured runtime values; they should be tuned only after testing with the actual camera and model engines.
+These are the configured runtime values used during camera-based validation. Re-tune them if the camera, environment or model engines change.
 
 ### Event processing
 
@@ -62,7 +62,7 @@ The repository includes species-specific WAV playback code, an alert manager and
 
 The GPIO controller is separate from the speaker system. Keep physical relay/ultrasonic hardware disabled until the wiring, driver circuit, power supply and fail-safe behaviour have been checked on the Jetson. Do not connect a relay load, siren or ultrasonic transducer directly to a Jetson GPIO pin.
 
-The Android app contains relay controls, but the current combined backend does not yet expose the relay control/status endpoints expected by those controls. Treat relay control through the app as **not integrated** at this stage.
+The Android companion app is connected to the Jetson backend for device health, live detections, event history and speaker-audio controls. The app also contains relay UI controls; however, the current combined backend does not expose the relay control/status endpoints expected by those controls. Treat only the relay-control feature as **not integrated**. Keep physical relay/ultrasonic hardware disabled until wiring and fail-safe behaviour are independently verified.
 
 ## System architecture
 
@@ -228,7 +228,7 @@ The `android_app/` directory contains the Android companion application. It conn
 
 Open the `android_app/` directory in Android Studio, allow Gradle sync to complete, and build/run the application on a device connected to the same network as the Jetson. Set the Jetson base URL in the app to match the device's reachable IP and port.
 
-The app includes relay UI controls, but relay API integration with the current combined backend is still pending. Do not treat those controls as operational until the matching backend endpoints and hardware tests are completed.
+The app-backend integration has been validated for device health, live detections, event history and speaker-audio controls. Relay UI controls are present in the app, but the matching relay control/status API is not exposed by the current combined backend; those controls are not part of the validated integration.
 
 ## Windows development path
 
@@ -265,7 +265,7 @@ The live wildlife event images are held in memory and are cleared when the proce
 
 ## Validation status
 
-Before a field demo, use `TEST_CHECKLIST.md` to validate:
+Field validation has been completed for the integrated camera, Jetson inference, event-processing, backend API and Android monitoring workflow. The validation checklist remains useful for repeat testing after changes to hardware, models, configuration or deployment environment. It covers:
 
 1. TensorRT engine loading and camera startup.
 2. Continuous MJPEG streaming.
@@ -273,10 +273,10 @@ Before a field demo, use `TEST_CHECKLIST.md` to validate:
 4. Event confirmation, duplicate suppression and CSV history.
 5. Analytics API responses after enough events have been collected.
 6. Audio playback and clean shutdown.
-7. Relay safety and hardware behaviour, only after the relay integration is completed.
-8. Multi-hour operation, temperature, storage use and false-positive behaviour.
+7. Relay safety and hardware behaviour, which remain separate from the validated app-backend workflow.
+8. Extended operation, temperature, storage use and false-positive behaviour.
 
-Passing Python syntax checks is not the same as passing Jetson hardware tests. The camera, TensorRT engines, speaker, GPIO circuit and long-duration operation must be tested on the actual target device.
+Validation applies to the tested setup and conditions; it should be repeated after material changes. It does not imply calibrated detection accuracy, guaranteed field performance in every environment, or proven deterrent effectiveness.
 
 ## Safety and limitations
 
